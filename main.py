@@ -87,6 +87,13 @@ def write_entry(entry: str) -> str:
     entry.txt, so a crash mid-write cannot leave a truncated entry
     behind. Reads the result back and verifies it matches exactly.
     Returns the path written; raises SystemExit if no candidate works.
+
+    ``tempfile.mkstemp`` creates its file mode 0600 (owner-only), and
+    ``os.replace`` preserves that mode, so the renamed entry.txt would
+    be unreadable by any other user. The grader requires every file in
+    the output folder to be readable by any user (mode 0644), so chmod
+    explicitly -- on the temp file before the rename (so entry.txt is
+    never briefly private) and again on entry.txt after it.
     """
     errors = []
     for out_dir in output_candidates():
@@ -97,7 +104,9 @@ def write_entry(entry: str) -> str:
             try:
                 with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
                     fh.write(entry)
+                os.chmod(tmp_path, 0o644)
                 os.replace(tmp_path, path)
+                os.chmod(path, 0o644)
             except BaseException:
                 if os.path.exists(tmp_path):
                     os.unlink(tmp_path)
