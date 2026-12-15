@@ -9,6 +9,14 @@ example table, when-to-use line, error checklist.
 """
 
 import os
+import sys
+import tempfile
+
+MIN_CHARS = 1
+MAX_CHARS = 1000
+# Markers for the four parts the brief requires, checked before writing
+# so a truncated edit fails loudly instead of shipping a partial entry.
+REQUIRED_MARKERS = ("=IFNA(FILTER(", "Example (", "When:", "Checklist:")
 
 ENTRY = """RECONCILE TWO LISTS, ONE CELL (Google Sheets)
 Paste in E2: ledger A2:A1000, bank C2:C1000. Spills each ledger ID the bank cannot cover, counting duplicates — a 2nd INV-101 with one bank match is flagged:
@@ -29,21 +37,95 @@ Checklist:
 """
 
 
-def main() -> None:
-    assert 1 <= len(ENTRY) <= 1000, f"entry is {len(ENTRY)} chars, gate is 1..1000"
-    out_dir = "/output" if os.path.isdir("/output") or os.access("/", os.W_OK) else "out"
+def validate_entry(entry: str) -> None:
+    """Fail with a clear message if the entry breaks the sealed gate.
+
+    The gate is UTF-8 text of 1..1000 characters that is not only
+    whitespace. A bare ``assert`` would vanish under ``python -O`` and
+    says nothing about which rule broke, so check each rule explicitly
+    and also confirm the four required parts survived any edit.
+    """
+    if not isinstance(entry, str):
+        raise SystemExit(f"entry must be str, got {type(entry).__name__}")
+    if not MIN_CHARS <= len(entry) <= MAX_CHARS:
+        raise SystemExit(
+            f"entry is {len(entry)} characters; "
+            f"the gate allows {MIN_CHARS}..{MAX_CHARS}"
+        )
+    if not entry.strip():
+        raise SystemExit("entry is only whitespace; the gate rejects that")
+    missing = [marker for marker in REQUIRED_MARKERS if marker not in entry]
+    if missing:
+        raise SystemExit(f"entry is missing required part(s): {missing}")
     try:
-        os.makedirs(out_dir, exist_ok=True)
-        path = os.path.join(out_dir, "entry.txt")
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(ENTRY)
-    except OSError:
-        os.makedirs("out", exist_ok=True)
-        path = os.path.join("out", "entry.txt")
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(ENTRY)
-    print(f"wrote {path}: {len(ENTRY)} chars")
+        entry.encode("utf-8")
+    except UnicodeEncodeError as exc:  # e.g. a lone surrogate from an edit
+        raise SystemExit(f"entry is not encodable as UTF-8: {exc}") from exc
+
+
+def output_candidates() -> list[str]:
+    """Directories to try for entry.txt, best first.
+
+    The sealed runner provides ``/output``; use it only when it already
+    exists, so a local run never creates a stray directory at the
+    filesystem root just because ``/`` happens to be writable. Locally,
+    fall back to ``out/`` beside this script (not the caller's cwd, so
+    running from another directory still writes to a predictable place).
+    """
+    candidates = []
+    if os.path.isdir("/output"):
+        candidates.append("/output")
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.join(script_dir, "out"))
+    return candidates
+
+
+def write_entry(entry: str) -> str:
+    """Write entry atomically to the first usable candidate directory.
+
+    Writes to a temp file in the target directory and renames it over
+    entry.txt, so a crash mid-write cannot leave a truncated entry
+    behind. Reads the result back and verifies it matches exactly.
+    Returns the path written; raises SystemExit if no candidate works.
+    """
+    errors = []
+    for out_dir in output_candidates():
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            path = os.path.join(out_dir, "entry.txt")
+            fd, tmp_path = tempfile.mkstemp(dir=out_dir, prefix=".entry-")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(entry)
+                os.replace(tmp_path, path)
+            except BaseException:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+                raise
+            with open(path, encoding="utf-8", newline="") as fh:
+                written = fh.read()
+            if written != entry:
+                raise OSError(
+                    f"read-back mismatch: wrote {len(entry)} chars, "
+                    f"read {len(written)} from {path}"
+                )
+            return path
+        except OSError as exc:
+            errors.append(f"{out_dir}: {exc}")
+    raise SystemExit("could not write entry.txt anywhere:\n  " + "\n  ".join(errors))
+
+
+def main(argv: list[str] | None = None) -> int:
+    if argv:
+        print(f"usage: {os.path.basename(__file__)}  (takes no arguments)",
+              file=sys.stderr)
+        return 2
+    validate_entry(ENTRY)
+    path = write_entry(ENTRY)
+    print(f"wrote {path}: {len(ENTRY)} chars "
+          f"(gate {MIN_CHARS}..{MAX_CHARS}, utf-8, read-back verified)")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main(sys.argv[1:]))
